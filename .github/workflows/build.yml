@@ -1,0 +1,80 @@
+name: build
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+    branches: [master]
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build DiceDB
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: '1.24.1'
+
+      - name: Download dependencies
+        run: go mod download
+
+      - name: Build
+        run: make build
+
+      - name: Install DiceDB CLI
+        run: curl -sL https://raw.githubusercontent.com/dicedb/dicedb-cli/refs/heads/master/install.sh | sudo sh
+
+      - name: Start DiceDB server
+        run: |
+          ./dicedb --engine ironhawk --log-level debug --enable-wal > dicedb.log 2>&1 &
+          echo $! > dicedb.pid
+          # Wait for server to be ready
+          echo "Waiting for DiceDB server to be ready..."
+          for i in {1..60}; do
+            echo "Attempting to connect to DiceDB (attempt $i)..."
+            OUTPUT=$(printf "SET k1 v1\nGET k1\n" | dicedb-cli --host localhost --port 7379 2>&1 || true)
+            echo "dicedb-cli output: $OUTPUT"
+            if echo "$OUTPUT" | grep -q "v1"; then
+              echo "DiceDB server is ready and responding to commands"
+              break
+            fi
+            if [ $i -eq 60 ]; then
+              echo "Server failed to start properly. Logs:"
+              cat dicedb.log
+              exit 1
+            fi
+            echo "Waiting for DiceDB server... ($i/60)"
+            sleep 1
+          done
+          # Give it a bit more time to fully initialize
+          sleep 2
+
+      - name: Stop DiceDB server
+        if: always()
+        run: |
+          if [ -f dicedb.pid ]; then
+            kill $(cat dicedb.pid) || true
+            rm dicedb.pid
+          fi
+
+      - name: Upload DiceDB logs
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: dicedb-logs
+          path: dicedb.log
+          retention-days: 7
+
+      - name: Upload binary artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: dicedb-binary
+          path: ./dicedb
+          retention-days: 7
